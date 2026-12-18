@@ -35,4 +35,7 @@ export class CreateTemplateDto {
 
   @IsOptional()
   sampleVariables?: Record<string, unknown>;
+
+  @IsOptional()
+  variableTypes?: Record<string, unknown>;
 }

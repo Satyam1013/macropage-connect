@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unsafe-assignment */
 import { Types } from "mongoose";
 import { CampaignsService } from "./campaigns.service";
 
@@ -10,7 +11,12 @@ const exec = <T>(v: T) => {
   return q;
 };
 
-function setup(recipientCount: number, statuses: string[] = []) {
+function setup(
+  recipientCount: number,
+  statuses: string[] = [],
+  extra: Record<string, unknown> = {},
+  rows: Record<string, unknown>[] = [],
+) {
   const recipients = Array.from({ length: recipientCount }, (_, i) => ({
     _id: `r${i}`,
     contactId: new Types.ObjectId().toString(),
@@ -24,6 +30,7 @@ function setup(recipientCount: number, statuses: string[] = []) {
     templateId: "tpl",
     variableMapping: {},
     createdBy: "u",
+    ...extra,
   };
   const campaignModel = {
     findById: jest.fn(() => ({
@@ -69,6 +76,12 @@ function setup(recipientCount: number, statuses: string[] = []) {
     {} as never,
     {} as never,
     {} as never,
+    {
+      find: () =>
+        exec(
+          rows.map((r, i) => ({ contactId: recipients[i].contactId, ...r })),
+        ),
+    } as never,
   );
   const run = () =>
     (
@@ -76,7 +89,7 @@ function setup(recipientCount: number, statuses: string[] = []) {
         processCampaign: (id: string, t: string) => Promise<void>;
       }
     ).processCampaign("camp", "tenant");
-  return { run, client, contactModel, campaignModel };
+  return { run, client, contactModel, campaignModel, recipientModel };
 }
 
 describe("CampaignsService campaign sending", () => {
@@ -95,5 +108,39 @@ describe("CampaignsService campaign sending", () => {
     const t = setup(25, ["RUNNING", "PAUSED"]);
     await t.run();
     expect(t.client.sendMessage).toHaveBeenCalledTimes(20);
+  });
+
+  it("fills variables from the CSV row and skips a recipient with no value", async () => {
+    const t = setup(
+      2,
+      [],
+      {
+        audienceType: "csv",
+        variableMapping: { "{{1}}": "customField:vehicle_number" },
+      },
+      [
+        { customFields: { vehicle_number: "CG13" } },
+        { customFields: { vehicle_number: "" } },
+      ],
+    );
+    await t.run();
+    expect(t.client.sendMessage).toHaveBeenCalledTimes(1);
+    expect(t.client.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        template: expect.objectContaining({
+          components: [
+            { type: "body", parameters: [{ type: "text", text: "CG13" }] },
+          ],
+        }),
+      }),
+    );
+    expect(t.recipientModel.updateOne).toHaveBeenCalledWith(
+      { _id: "r1" },
+      expect.objectContaining({
+        status: "failed",
+        failureReason:
+          "Not sent: no value for {{1}} (customField:vehicle_number)",
+      }),
+    );
   });
 });

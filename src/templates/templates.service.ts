@@ -334,6 +334,7 @@ export class TemplatesService {
     t.footer = footer;
     t.buttons = buttons;
     t.sampleVariables = sampleVariables;
+    t.variableTypes = dto.variableTypes ?? t.variableTypes;
     t.category = category;
     t.status = "PENDING";
     t.rejectionReason = undefined;

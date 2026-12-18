@@ -57,6 +57,7 @@ function setup(opts: {
     {} as never,
     {} as never,
     {} as never,
+    {} as never,
   );
   return { service, recipientModel, campaignModel };
 }

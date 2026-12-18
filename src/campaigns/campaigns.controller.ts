@@ -46,6 +46,15 @@ export class CampaignsController {
     return this.campaignsService.create(tenantId, req.user.id, dto);
   }
 
+  @Patch(":id")
+  update(
+    @Request() req: ProjectAuthReq,
+    @Param("id") id: string,
+    @Body() dto: Record<string, unknown>,
+  ) {
+    return this.campaignsService.update(req.projectId, id, dto);
+  }
+
   @Post(":id/launch")
   launch(@Request() req: ProjectAuthReq, @Param("id") id: string) {
     const tenantId = req.projectId;

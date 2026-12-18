@@ -5,6 +5,10 @@ import {
   CampaignRecipient,
   CampaignRecipientSchema,
 } from "../schemas/campaign-recipient.schema";
+import {
+  CampaignAudienceRow,
+  CampaignAudienceRowSchema,
+} from "../schemas/campaign-audience-row.schema";
 import { Template, TemplateSchema } from "../schemas/template.schema";
 import { Contact, ContactSchema } from "../schemas/contact.schema";
 import { User, UserSchema } from "../users/schemas/user.schema";
@@ -36,6 +40,7 @@ import {
     MongooseModule.forFeature([
       { name: Campaign.name, schema: CampaignSchema },
       { name: CampaignRecipient.name, schema: CampaignRecipientSchema },
+      { name: CampaignAudienceRow.name, schema: CampaignAudienceRowSchema },
       { name: Template.name, schema: TemplateSchema },
       { name: Contact.name, schema: ContactSchema },
       { name: User.name, schema: UserSchema },

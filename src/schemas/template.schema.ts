@@ -10,7 +10,18 @@ export type TemplateDocument = HydratedDocument<Template> & {
   updatedAt: Date;
 };
 
-@Schema({ timestamps: true })
+@Schema({
+  timestamps: true,
+  // Clients pre-select variable mappings from these two, so they're always in
+  // the response (Mongoose otherwise drops empty objects).
+  toJSON: {
+    transform: (_doc, ret: Record<string, unknown>) => {
+      ret.sampleVariables ??= {};
+      ret.variableTypes ??= {};
+      return ret;
+    },
+  },
+})
 export class Template {
   @Prop({ required: true, index: true })
   tenantId!: string;
@@ -48,6 +59,10 @@ export class Template {
 
   @Prop({ type: Object })
   sampleVariables?: Record<string, unknown>;
+
+  // sampleVariables key → type, as chosen when the template was created.
+  @Prop({ type: Object })
+  variableTypes?: Record<string, unknown>;
 
   @Prop()
   rejectionReason?: string;
