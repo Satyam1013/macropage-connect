@@ -113,11 +113,13 @@ describe("CampaignsService with a CSV audience", () => {
       status: "DRAFT",
       audienceTags: [],
       ...campaign,
+      toObject: () => ({ ...campaign }),
     };
     const campaignModel = {
       findOne: jest.fn(() => query(doc)),
       // launch() reads the stored audience via findById(...).select("+csvContactIds")
       findById: jest.fn(() => query(doc)),
+      findOneAndUpdate: jest.fn(() => query(doc)),
       create: jest.fn((d: unknown) => Promise.resolve(d)),
       updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
     };
@@ -159,6 +161,11 @@ describe("CampaignsService with a CSV audience", () => {
       {} as never,
       {} as never,
       queue as never,
+      {
+        deleteMany: jest.fn().mockResolvedValue({}),
+        insertMany: jest.fn().mockResolvedValue([]),
+        find: jest.fn(() => query([])),
+      } as never,
     );
     return {
       service,
@@ -242,6 +249,36 @@ describe("CampaignsService with a CSV audience", () => {
         audienceType: "csv",
         csvFileUrl: FILE_URL,
       }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it("edits a draft without re-reading an unchanged CSV", async () => {
+    const t = setup({ audienceType: "csv", csvFileUrl: FILE_URL });
+    await t.service.update(TENANT, t.campaignId, {
+      audienceType: "csv",
+      csvFileUrl: FILE_URL,
+      variableMapping: { "{{1}}": "company" },
+      status: "COMPLETED", // not editable
+    });
+    expect(t.contactsService.prepareCsvAudience).not.toHaveBeenCalled();
+    expect(t.campaignModel.findOneAndUpdate).toHaveBeenCalledWith(
+      expect.anything(),
+      {
+        $set: {
+          audienceType: "csv",
+          csvFileUrl: FILE_URL,
+          variableMapping: { "{{1}}": "company" },
+        },
+        $unset: {},
+      },
+      { new: true },
+    );
+  });
+
+  it("refuses to edit a running campaign", async () => {
+    const t = setup({ status: "RUNNING" });
+    await expect(
+      t.service.update(TENANT, t.campaignId, { name: "x" }),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 

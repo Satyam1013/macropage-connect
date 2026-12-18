@@ -21,7 +21,7 @@ import {
 } from "../schemas/contact-segment.schema";
 import { CreateContactDto } from "./dto/create-contact.dto";
 import { CreateSegmentDto } from "./dto/create-segment.dto";
-import type { ContactFilters } from "./contacts.types";
+import { CUSTOM_FIELD_PREFIX, type ContactFilters } from "./contacts.types";
 
 const IMPORT_FIELDS = [
   "name",
@@ -541,7 +541,20 @@ export class ContactsService {
     const getField = (row: Record<string, string>, field: ImportField) =>
       (row[mapping[field]] ?? "").toString().trim();
 
-    const rows: { phone: string; data: Partial<Contact> }[] = [];
+    // "customField:<name>" → CSV header
+    const customColumns = Object.entries(columnMapping ?? {})
+      .filter(([key]) => key.startsWith(CUSTOM_FIELD_PREFIX))
+      .map(([key, header]) => ({
+        name: key.slice(CUSTOM_FIELD_PREFIX.length),
+        header: header.trim(),
+      }));
+
+    const rows: {
+      phone: string;
+      data: Partial<Contact>;
+      values: Record<string, string>;
+      customFields: Record<string, string>;
+    }[] = [];
     const errors: { row: number; reason: string }[] = [];
 
     rawRows.forEach((row, i) => {
@@ -566,6 +579,20 @@ export class ContactsService {
       const tagsRaw = getField(row, "tags");
       rows.push({
         phone,
+        values: Object.fromEntries(
+          IMPORT_FIELDS.filter(
+            (field) =>
+              field !== "phone" &&
+              field !== "tags" &&
+              Object.hasOwn(row, mapping[field]),
+          ).map((field) => [field, getField(row, field)]),
+        ),
+        customFields: Object.fromEntries(
+          customColumns.map(({ name, header }) => [
+            name,
+            (row[header] ?? "").toString().trim(),
+          ]),
+        ),
         data: {
           tenantId,
           name: name || phone,
@@ -586,7 +613,13 @@ export class ContactsService {
       });
     });
 
-    return { totalRows: rawRows.length, rows, errors };
+    const headers = rawRows.length > 0 ? Object.keys(rawRows[0]) : [];
+    const missingColumns =
+      headers.length > 0
+        ? customColumns.filter((c) => !headers.includes(c.header))
+        : [];
+
+    return { totalRows: rawRows.length, rows, errors, missingColumns };
   }
 
   async importContacts(
@@ -652,24 +685,29 @@ export class ContactsService {
   /**
    * Resolves a CSV campaign audience: every valid number in the file,
    * de-duplicated. Numbers not yet in contacts are added (name falls back
-   * to the number); existing contacts are left untouched. Opted-out
-   * contacts are excluded, as for every campaign.
+   * to the number); existing contacts only get their mapped custom fields
+   * updated. Opted-out contacts are excluded, as for every campaign.
+   * Each contact comes back with its row's values, for template variables.
    */
   async prepareCsvAudience(
     tenantId: string,
     fileUrl: string,
     columnMapping?: Record<string, string>,
   ) {
-    const { totalRows, rows, errors } = await this.readImportRows(
-      tenantId,
-      fileUrl,
-      columnMapping,
-      { requireName: false },
-    );
+    const { totalRows, rows, errors, missingColumns } =
+      await this.readImportRows(tenantId, fileUrl, columnMapping, {
+        requireName: false,
+      });
+    if (missingColumns.length > 0) {
+      throw new BadRequestException(
+        `The file has no column named ${missingColumns.map((c) => `"${c.header}"`).join(", ")}`,
+      );
+    }
 
-    const byPhone = new Map<string, Partial<Contact>>();
-    for (const { phone, data } of rows) {
-      if (!byPhone.has(phone)) byPhone.set(phone, data);
+    // First row wins for a number that appears twice.
+    const byPhone = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) {
+      if (!byPhone.has(row.phone)) byPhone.set(row.phone, row);
     }
     const phones = [...byPhone.keys()];
 
@@ -684,7 +722,7 @@ export class ContactsService {
     );
     const toInsert = phones
       .filter((phone) => !existing.has(phone))
-      .map((phone) => byPhone.get(phone)!);
+      .map((phone) => byPhone.get(phone)!.data);
     if (toInsert.length > 0) {
       try {
         await this.contactModel.insertMany(toInsert, { ordered: false });
@@ -695,6 +733,28 @@ export class ContactsService {
       }
     }
 
+    // New and existing contacts alike; a blank cell never erases saved data.
+    const customFieldUpdates = [...byPhone.values()].flatMap((row) => {
+      const set = Object.fromEntries(
+        Object.entries(row.customFields)
+          .filter(([, value]) => value)
+          .map(([name, value]) => [`customFields.${name}`, value]),
+      );
+      return Object.keys(set).length > 0
+        ? [
+            {
+              updateOne: {
+                filter: { tenantId, phone: row.phone },
+                update: { $set: set },
+              },
+            },
+          ]
+        : [];
+    });
+    if (customFieldUpdates.length > 0) {
+      await this.contactModel.bulkWrite(customFieldUpdates, { ordered: false });
+    }
+
     const contacts = await this.contactModel
       .find({ tenantId, phone: { $in: phones }, isOptedOut: { $ne: true } })
       .select("_id phone")
@@ -702,7 +762,15 @@ export class ContactsService {
       .exec();
 
     return {
-      contacts: contacts.map((c) => ({ id: String(c._id), phone: c.phone })),
+      contacts: contacts.map((c) => {
+        const row = byPhone.get(c.phone);
+        return {
+          id: String(c._id),
+          phone: c.phone,
+          values: row?.values,
+          customFields: row?.customFields,
+        };
+      }),
       stats: {
         totalRows,
         invalid: errors.length,

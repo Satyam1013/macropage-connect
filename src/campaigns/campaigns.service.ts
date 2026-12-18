@@ -5,16 +5,22 @@ import {
   BadRequestException,
   HttpException,
 } from "@nestjs/common";
+import { isDeepStrictEqual } from "node:util";
 import { InjectModel } from "@nestjs/mongoose";
 import { InjectQueue } from "@nestjs/bullmq";
 import { Queue } from "bullmq";
 import { Model, Types } from "mongoose";
 import { CampaignJobData } from "../queue/queue.types";
+import type { CampaignStatus } from "./campaigns.types";
 import { Campaign, CampaignDocument } from "../schemas/campaign.schema";
 import {
   CampaignRecipient,
   CampaignRecipientDocument,
 } from "../schemas/campaign-recipient.schema";
+import {
+  CampaignAudienceRow,
+  CampaignAudienceRowDocument,
+} from "../schemas/campaign-audience-row.schema";
 import { Template, TemplateDocument } from "../schemas/template.schema";
 import { Contact, ContactDocument } from "../schemas/contact.schema";
 import { User, UserDocument } from "../users/schemas/user.schema";
@@ -32,34 +38,16 @@ import {
   resolveHeaderMedia,
 } from "../templates/template-header.util";
 import { EmailService } from "../queue/email.service";
+import {
+  assertCampaignMappings,
+  resolveBodyParams,
+  type CsvRowValues,
+} from "./campaign-variables";
 
 function normalizePhone(raw: string): string {
   const digits = raw.replace(/\D/g, "");
   if (digits.length === 10 && /^[6-9]/.test(digits)) return `91${digits}`;
   return digits;
-}
-
-// variableMapping keys look like "{{1}}", "{{2}}" — values are either a
-// contactX merge-tag pulled from the recipient's own record, or a literal
-// string to send as-is.
-function resolveCampaignVariable(
-  mappingValue: unknown,
-  contact: ContactDocument,
-): string {
-  if (typeof mappingValue !== "string") return "";
-  const contactFields: Record<string, string | undefined> = {
-    contactName: contact.name,
-    contactPhone: contact.phone,
-    contactEmail: contact.email,
-    contactCompany: contact.company,
-    contactCity: contact.city,
-    contactState: contact.state,
-    contactCountry: contact.country,
-    contactJobTitle: contact.jobTitle,
-  };
-  return mappingValue in contactFields
-    ? (contactFields[mappingValue] ?? "")
-    : mappingValue;
 }
 
 // Recipients sent in parallel per batch, and the minimum time per batch:
@@ -71,6 +59,7 @@ function buildTemplateComponents(
   variableMapping: Record<string, unknown>,
   header: Record<string, unknown> | undefined,
   contact: ContactDocument,
+  row: CsvRowValues | undefined,
 ): Record<string, unknown>[] {
   const components: Record<string, unknown>[] = [];
 
@@ -79,19 +68,17 @@ function buildTemplateComponents(
   const headerComp = headerComponent(resolveHeaderMedia(undefined, header));
   if (headerComp) components.push(headerComp);
 
-  const bodyParams = Object.entries(variableMapping ?? {})
-    .map(([key, value]) => {
-      const match = /^\{\{(\d+)\}\}$/.exec(key);
-      return match ? { index: Number(match[1]), value } : null;
-    })
-    .filter((e): e is { index: number; value: unknown } => e !== null)
-    .sort((a, b) => a.index - b.index)
-    .map((e) => ({
-      type: "text",
-      text: resolveCampaignVariable(e.value, contact),
-    }));
-  if (bodyParams.length > 0) {
-    components.push({ type: "body", parameters: bodyParams });
+  const { parameters, missing } = resolveBodyParams(
+    variableMapping,
+    contact,
+    row,
+  );
+  // Skip rather than send a made-up fallback; the reason shows per recipient.
+  if (missing.length > 0) {
+    throw new Error(`Not sent: no value for ${missing.join(", ")}`);
+  }
+  if (parameters.length > 0) {
+    components.push({ type: "body", parameters });
   }
 
   return components;
@@ -113,6 +100,24 @@ function csvFileUrlOf(c: {
     ? c.csvUploadId
     : undefined;
 }
+
+// What PATCH may change; counters, status and ownership are server-managed.
+const EDITABLE_FIELDS = [
+  "name",
+  "templateId",
+  "audienceType",
+  "audienceTags",
+  "csvUploadId",
+  "csvFileUrl",
+  "csvColumnMapping",
+  "variableMapping",
+  "sendSpeed",
+  "isAbTest",
+  "abTestTemplateId",
+  "abTestSplit",
+] as const;
+
+type CsvContact = CsvRowValues & { id: string };
 
 // Campaign recipient lifecycle; a webhook never moves a recipient back.
 const RECIPIENT_STATUS_RANK: Record<string, number> = {
@@ -153,6 +158,8 @@ export class CampaignsService {
     private readonly emailService: EmailService,
     @InjectQueue("campaigns")
     private readonly campaignsQueue: Queue<CampaignJobData>,
+    @InjectModel(CampaignAudienceRow.name)
+    private readonly audienceRowModel: Model<CampaignAudienceRowDocument>,
   ) {}
 
   private notifyCampaignOwner(
@@ -201,38 +208,19 @@ export class CampaignsService {
     if (typeof dto.templateId === "string") {
       dto.templateId = dto.templateId.replace(/^<|>$/g, "");
     }
+    assertCampaignMappings(dto);
 
     const scheduledAt = dto.scheduledAt ? new Date(dto.scheduledAt) : undefined;
     const isScheduled = !!scheduledAt && !Number.isNaN(scheduledAt.getTime());
 
+    const campaignId = new Types.ObjectId();
     // A CSV campaign must carry its file, or launch() would have nothing to
     // target. Reject it here rather than at (possibly scheduled) launch.
     if (isCsvAudience(dto.audienceType)) {
-      const fileUrl = csvFileUrlOf(dto);
-      if (!fileUrl) {
-        throw new BadRequestException(
-          'audienceType "csv" requires csvFileUrl (the uploaded file URL)',
-        );
-      }
-      this.contactsService.assertImportFileUrl(fileUrl);
-
-      // Resolve now, while the presigned upload URL is still valid.
-      const { contacts, stats } = await this.contactsService.prepareCsvAudience(
-        tenantId,
-        fileUrl,
-        dto.csvColumnMapping,
-      );
-      if (contacts.length === 0) {
-        throw new BadRequestException(
-          "The CSV has no valid, opted-in phone numbers to send to.",
-        );
-      }
-      dto.audienceType = "csv";
-      dto.csvFileUrl = fileUrl;
-      dto.csvContactIds = contacts.map((c) => c.id);
-      dto.csvStats = stats;
-      dto.totalContacts = contacts.length;
-      dto.validContacts = contacts.length;
+      const audience = await this.resolveCsvAudience(tenantId, dto);
+      Object.assign(dto, audience.fields);
+      // Saved first, so a campaign never exists without its row values.
+      await this.saveAudienceRows(String(campaignId), audience.contacts);
     } else {
       // Only ever set from a parsed file above.
       delete dto.csvContactIds;
@@ -240,31 +228,177 @@ export class CampaignsService {
 
     const campaign = await this.campaignModel.create({
       ...dto,
+      _id: campaignId,
       tenantId,
       createdBy: userId,
       status: isScheduled ? "SCHEDULED" : "DRAFT",
-    });
+    } as Partial<CampaignDocument>);
 
-    // Delayed BullMQ job instead of a polling cron — Redis fires this at
-    // the exact scheduled time and the job survives process restarts.
-    if (isScheduled) {
-      await this.campaignsQueue.add(
-        "launch",
-        { campaignId: String(campaign._id) },
-        {
-          jobId: String(campaign._id),
-          delay: Math.max(0, scheduledAt.getTime() - Date.now()),
-        },
-      );
-      this.notifyCampaignScheduled(campaign).catch((err: unknown) =>
-        this.logger.error(
-          `Failed to send scheduled-campaign email for ${campaign.id}`,
-          err,
-        ),
-      );
-    }
+    if (isScheduled) await this.scheduleLaunch(campaign, scheduledAt);
 
     return campaign;
+  }
+
+  /**
+   * Edits a DRAFT or SCHEDULED campaign. Fields left out keep their value;
+   * scheduledAt: null unschedules.
+   */
+  async update(
+    tenantId: string,
+    id: string,
+    dto: Record<string, unknown>,
+  ): Promise<CampaignDocument> {
+    const campaign = await this.findOne(tenantId, id);
+    const editable: CampaignStatus[] = ["DRAFT", "SCHEDULED"];
+    const notEditable = () =>
+      new BadRequestException(
+        "Only draft or scheduled campaigns can be edited",
+      );
+    if (!editable.includes(campaign.status)) throw notEditable();
+    assertCampaignMappings(dto);
+
+    const $set: Record<string, unknown> = {};
+    const $unset: Record<string, 1> = {};
+    for (const key of EDITABLE_FIELDS) {
+      if (dto[key] !== undefined) $set[key] = dto[key];
+    }
+    if (typeof $set.templateId === "string") {
+      $set.templateId = $set.templateId.replace(/^<|>$/g, "");
+    }
+
+    let scheduledAt: Date | undefined;
+    if (dto.scheduledAt !== undefined) {
+      if (dto.scheduledAt) {
+        scheduledAt = new Date(dto.scheduledAt as string);
+        if (Number.isNaN(scheduledAt.getTime())) {
+          throw new BadRequestException("scheduledAt is not a valid date");
+        }
+        $set.scheduledAt = scheduledAt;
+        $set.status = "SCHEDULED";
+      } else {
+        $unset.scheduledAt = 1;
+        $set.status = "DRAFT";
+      }
+    }
+
+    const next = { ...campaign.toObject(), ...$set } as Partial<Campaign>;
+    const wasCsv = isCsvAudience(campaign.audienceType);
+    let contacts: CsvContact[] | undefined;
+    if (isCsvAudience(next.audienceType)) {
+      // Re-read the file only when it or its mapping changed: the stored URL
+      // has usually expired by the time a draft is edited.
+      const changed =
+        !wasCsv ||
+        csvFileUrlOf(next) !== csvFileUrlOf(campaign) ||
+        !isDeepStrictEqual(next.csvColumnMapping, campaign.csvColumnMapping);
+      if (changed) {
+        const audience = await this.resolveCsvAudience(tenantId, next);
+        Object.assign($set, audience.fields);
+        contacts = audience.contacts;
+      }
+    } else if (wasCsv) {
+      $unset.csvContactIds = 1;
+      $unset.csvStats = 1;
+      $set.totalContacts = 0;
+      $set.validContacts = 0;
+      contacts = [];
+    }
+
+    const updated = await this.campaignModel
+      .findOneAndUpdate(
+        { _id: id, tenantId, status: { $in: editable } },
+        { $set, $unset },
+        { new: true },
+      )
+      .exec();
+    if (!updated) throw notEditable();
+    if (contacts) await this.saveAudienceRows(id, contacts);
+
+    if (dto.scheduledAt !== undefined) {
+      await this.removeScheduledJob(id);
+      if (scheduledAt) {
+        const moved =
+          campaign.status !== "SCHEDULED" ||
+          campaign.scheduledAt?.getTime() !== scheduledAt.getTime();
+        await this.scheduleLaunch(updated, scheduledAt, moved);
+      }
+    }
+    return updated;
+  }
+
+  private async resolveCsvAudience(
+    tenantId: string,
+    dto: Partial<Campaign>,
+  ): Promise<{ fields: Partial<Campaign>; contacts: CsvContact[] }> {
+    const fileUrl = csvFileUrlOf(dto);
+    if (!fileUrl) {
+      throw new BadRequestException(
+        'audienceType "csv" requires csvFileUrl (the uploaded file URL)',
+      );
+    }
+    this.contactsService.assertImportFileUrl(fileUrl);
+
+    // Resolve now, while the presigned upload URL is still valid.
+    const { contacts, stats } = await this.contactsService.prepareCsvAudience(
+      tenantId,
+      fileUrl,
+      dto.csvColumnMapping,
+    );
+    if (contacts.length === 0) {
+      throw new BadRequestException(
+        "The CSV has no valid, opted-in phone numbers to send to.",
+      );
+    }
+    return {
+      fields: {
+        audienceType: "csv",
+        csvFileUrl: fileUrl,
+        csvContactIds: contacts.map((c) => c.id),
+        csvStats: stats,
+        totalContacts: contacts.length,
+        validContacts: contacts.length,
+      },
+      contacts,
+    };
+  }
+
+  private async saveAudienceRows(
+    campaignId: string,
+    contacts: CsvContact[],
+  ): Promise<void> {
+    await this.audienceRowModel.deleteMany({ campaignId });
+    await this.audienceRowModel.insertMany(
+      contacts.map((c) => ({
+        campaignId,
+        contactId: c.id,
+        values: c.values,
+        customFields: c.customFields,
+      })),
+    );
+  }
+
+  // Delayed BullMQ job instead of a polling cron — Redis fires this at the
+  // exact scheduled time and the job survives process restarts.
+  private async scheduleLaunch(
+    campaign: CampaignDocument,
+    scheduledAt: Date,
+    notify = true,
+  ): Promise<void> {
+    await this.campaignsQueue.add(
+      "launch",
+      { campaignId: String(campaign._id) },
+      {
+        jobId: String(campaign._id),
+        delay: Math.max(0, scheduledAt.getTime() - Date.now()),
+      },
+    );
+    if (!notify) return;
+    this.notifyCampaignScheduled(campaign).catch((err: unknown) =>
+      this.logger.error(
+        `Failed to send scheduled-campaign email for ${campaign.id}`,
+        err,
+      ),
+    );
   }
 
   private async notifyCampaignScheduled(
@@ -485,6 +619,17 @@ export class CampaignsService {
         })
         .exec();
       const contactById = new Map(contacts.map((c) => [String(c._id), c]));
+      // CSV campaigns resolve variables from the uploaded row.
+      const rows = isCsvAudience(campaign.audienceType)
+        ? await this.audienceRowModel
+            .find({
+              campaignId,
+              contactId: { $in: batch.map((r) => String(r.contactId)) },
+            })
+            .lean()
+            .exec()
+        : [];
+      const rowByContactId = new Map(rows.map((r) => [r.contactId, r]));
 
       await Promise.all(
         batch.map((recipient) =>
@@ -494,6 +639,7 @@ export class CampaignsService {
             client,
             recipient,
             contactById.get(String(recipient.contactId)),
+            rowByContactId.get(String(recipient.contactId)),
           ),
         ),
       );
@@ -536,17 +682,18 @@ export class CampaignsService {
     client: Awaited<ReturnType<MetaService["getClient"]>>,
     recipient: CampaignRecipientDocument,
     contact: ContactDocument | undefined,
+    row: CsvRowValues | undefined,
   ): Promise<void> {
     const campaignId = String(campaign._id);
     const tenantId = campaign.tenantId;
     try {
-      const components = contact
-        ? buildTemplateComponents(
-            campaign.variableMapping,
-            template.header,
-            contact,
-          )
-        : [];
+      // A contact deleted since launch still has its number and row values.
+      const components = buildTemplateComponents(
+        campaign.variableMapping,
+        template.header,
+        contact ?? ({ phone: recipient.phone } as ContactDocument),
+        row,
+      );
 
       const resp = await client.sendMessage({
         messaging_product: "whatsapp",
