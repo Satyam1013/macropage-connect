@@ -66,6 +66,8 @@ function describeMetaError(
   };
 }
 
+const MAX_CONVERSATIONS_PAGE = 100;
+
 @Injectable()
 export class ConversationsService {
   private readonly logger = new Logger(ConversationsService.name);
@@ -99,7 +101,13 @@ export class ConversationsService {
     role: string,
     filters: ConversationFilters = {},
   ) {
-    const { status, assignedTo, unread, page = 1, limit = 20 } = filters;
+    const { status, assignedTo, unread } = filters;
+    // Bad or oversized values fall back instead of returning everything.
+    const page = Math.max(1, Math.floor(Number(filters.page)) || 1);
+    const limit = Math.min(
+      MAX_CONVERSATIONS_PAGE,
+      Math.max(1, Math.floor(Number(filters.limit)) || 20),
+    );
     const where: Record<string, unknown> = { tenantId };
 
     if (role === "AGENT") where.assignedTo = userId;
@@ -110,7 +118,8 @@ export class ConversationsService {
     const [conversations, total] = await Promise.all([
       this.convModel
         .find(where)
-        .sort({ lastMessageAt: -1 })
+        // _id breaks ties, so a page boundary never repeats or skips a chat.
+        .sort({ lastMessageAt: -1, _id: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
         .lean()
@@ -167,7 +176,14 @@ export class ConversationsService {
       }),
     );
 
-    return { data, total, page, limit };
+    return {
+      data,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+      hasMore: page * limit < total,
+    };
   }
 
   async findOne(tenantId: string, id: string, userId: string, role: string) {
