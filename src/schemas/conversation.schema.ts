@@ -58,3 +58,4 @@ export class Conversation {
 }
 
 export const ConversationSchema = SchemaFactory.createForClass(Conversation);
+ConversationSchema.index({ tenantId: 1, lastMessageAt: -1, _id: -1 });
